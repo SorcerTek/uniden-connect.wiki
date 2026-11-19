@@ -5,8 +5,8 @@ Welcome to the uniden-connect wiki!
 | | |
 |---|---|
 | **Product** | Uniden Connect: network touchscreen remote and audio receiver for the Uniden SDS200 |
-| **Target hardware** | Freenove ESP32-S3 3.5" Display, FNK0104N (ESP32-S3-WROOM-1 N8R8) |
-| **Firmware baseline** | `main` branch, commit `c98bf48` (2026-11-18) |
+| **Target hardware** | Freenove ESP32-S3 3.5" Display, FNK0104N (ESP32-S3-WROOM-1 N8R8); M5Stack Tab5 (ESP32-P4, 5" 1280x720) |
+| **Firmware baseline** | Version **v2.0.1**, `main` branch, tag `v2.0.1` (2026-11-19) |
 | **Repository** | https://github.com/SorcerTek/uniden-connect |
 | **Document status** | Released. Describes the firmware exactly as it is at the baseline commit above. |
 
@@ -56,8 +56,9 @@ This document is the technical reference for the Uniden Connect firmware. It cov
 | F7 | Six favourites that hold the scanner on a saved department or system. |
 | F8 | On-screen Wi-Fi, scanner-IP and update-password setup, stored in non-volatile memory. |
 | F9 | Wireless (OTA) firmware updates. |
-| F10 | Software power control from the BOOT button (deep-sleep power off, restart), with a clean audio-session teardown. |
-| F11 | Network time clock, idle screen dimming, battery level indication, selectable key-backlight colour, boot logo and boot animation. |
+| F10 | Software power control from the BOOT button or **KEYS > POWER** (power off, restart, and on the Tab5 a return to the Launcher), with a clean audio-session teardown. |
+| F11 | Network time clock, idle screen dimming, battery level indication, Wi-Fi signal icon, selectable key-backlight colour, boot logo and boot animation, firmware version display. |
+| F12 | Runs on two boards from one source tree: Freenove FNK0104N and M5Stack Tab5 (all Tab5 display revisions). On the Tab5 the screen turns over automatically with the device. |
 
 ---
 
@@ -70,12 +71,12 @@ flowchart LR
         NTP["Internet NTP<br/>pool.ntp.org / time.nist.gov"]
         PC["Development computer<br/>PlatformIO"]
     end
-    subgraph DEV["Uniden Connect (FNK0104N)"]
+    subgraph DEV["Uniden Connect (FNK0104N or Tab5)"]
         CTRL["Control client<br/>UDP 50536"]
         RTSP["RTSP / RTP client<br/>TCP 554, UDP 5004"]
-        AUD["Audio out<br/>ES8311 + amplifier"]
+        AUD["Audio out<br/>ES8311 / ES8388 + amplifier"]
         CALLS["Call detector<br/>log / WAV / 1050 Hz"]
-        UI["Touch UI<br/>ST77922 480x320"]
+        UI["Touch UI<br/>480x320 or 1280x720"]
         SD[("microSD<br/>FAT32")]
         NVS[("NVS flash<br/>settings")]
     end
@@ -87,7 +88,7 @@ flowchart LR
     CTRL --> UI
     UI --> NVS
     NTP --> UI
-    PC -- "USB-C or OTA (espota)" --> DEV
+    PC -- "USB-C, OTA (FNK0104N) or Launcher (Tab5)" --> DEV
 ```
 
 The device is a network client only. It never connects to the scanner over USB, and it needs no software on the scanner other than the SDS200's built-in network services.
@@ -96,7 +97,10 @@ The device is a network client only. It never connects to the scanner over USB, 
 
 ## 3. Hardware
 
-### 3.1 Platform
+The firmware supports two boards. The board is selected at build time by the PlatformIO
+environment (`fnk0104n` or `tab5`). Everything above the board layer is shared.
+
+### 3.1 Freenove FNK0104N platform
 
 | Item | Specification |
 |---|---|
@@ -108,7 +112,7 @@ The device is a network client only. It never connects to the scanner over USB, 
 | USB | Native ESP32-S3 USB (USB-CDC serial, VID:PID 303a:1001) on USB-C |
 | Power | Single-cell LiPo with onboard charger. Battery voltage is sensed on an ADC pin. |
 
-### 3.2 Pin assignments (as used by the firmware)
+### 3.2 FNK0104N pin assignments (as used by the firmware)
 
 | Function | Signal | GPIO |
 |---|---|---|
@@ -124,6 +128,32 @@ The device is a network client only. It never connects to the scanner over USB, 
 
 The ST77922 has no reset line. It only accepts full-width window writes reliably, so the driver always transfers complete 320-pixel rows. The panel is fully reset only by removing power.
 
+### 3.3 M5Stack Tab5 platform
+
+| Item | Specification |
+|---|---|
+| SoC | ESP32-P4 (RISC-V, 360 MHz), 16 MB flash, 32 MB PSRAM (run at 200 MHz) |
+| Display | 5" IPS, 1280 x 720, MIPI-DSI. Three panel revisions exist (ILI9881C + GT911 touch, ST7123, ST7121); M5GFX detects the fitted one automatically. |
+| Touch | Capacitive (GT911 or built into the ST712x) |
+| Wi-Fi | ESP32-C6 co-processor over SDIO (ESP-Hosted), 2.4 GHz |
+| Audio | ES8388 codec, NS4150B speaker amplifier, 3.5 mm headphone jack (same signal as the speaker) |
+| Storage | microSD slot, used in SPI mode (SDMMC would clash with the Wi-Fi chip's SDIO link) |
+| Power | NP-F550 battery pack (Tab5 kit); power button (no BOOT button available to the firmware) |
+| Motion | BMI270 IMU, used for automatic 180° screen flip |
+
+### 3.4 Tab5 pins and specifics
+
+| Function | Detail |
+|---|---|
+| Wi-Fi (ESP32-C6, SDIO) | CLK 12, CMD 13, D0 11, D1 10, D2 9, D3 8, RESET 15 (`TAB5_WIFI_SDIO_PINS`) |
+| microSD (SPI) | SCK 43, MISO 39, MOSI 44, CS 42 |
+| Display, touch, audio, power, IMU | Handled by M5Unified / M5GFX (I2C IO expanders, DSI panel, ES8388) |
+
+The display draws from a frame buffer in PSRAM. The firmware keeps its drawing canvas in the
+panel's own orientation and pixel format, so an update is a plain memory copy, and on the main
+screen it only redraws the regions whose content changed (top bar, scanner information, buttons).
+The boot logo and animation are decoded with the ESP32-P4's hardware JPEG decoder.
+
 ---
 
 ## 4. Firmware architecture
@@ -133,18 +163,24 @@ The ST77922 has no reset line. It only accepts full-width window writes reliably
 | Item | Value |
 |---|---|
 | Build system | PlatformIO |
-| Platform | `espressif32@6.9.0` (Arduino-ESP32 core) |
+| Platform (FNK0104N) | `espressif32@6.9.0` (Arduino-ESP32 2.x core) |
+| Platform (Tab5) | pioarduino `55.03.30-2`, with Arduino-ESP32 **3.3.10** core and Espressif's `esp32p4_es` libraries (200 MHz PSRAM, ESP-Hosted 2.12.8), packaged by `tools/make_tab5_libs.py` |
+| Libraries (Tab5) | `m5stack/M5Unified@0.3.0`, `m5stack/M5GFX@0.3.0` |
 | Board definition | `esp32-s3-devkitc-1`, overridden for N8R8: `memory_type = qio_opi`, `flash_mode = qio`, `psram_type = opi`, 8 MB, `default_8MB.csv` partitions |
 | Graphics library | `lovyan03/LovyanGFX@1.1.16` (off-screen sprite only; panel I/O is done by the project's own driver) |
 | Build flags | `-DBOARD_HAS_PSRAM`, `-DCORE_DEBUG_LEVEL=2`, `-DARDUINO_USB_CDC_ON_BOOT=1` |
-| Embedded assets | `data/boot_logo.jpg`, `data/boot_anim.bin` (via `board_build.embed_files`) |
-| Environments | `fnk0104n` (USB upload, 921600 baud), `fnk0104n_ota` (espota to `uniden-connect.local`) |
+| Embedded assets | `data/boot_logo.jpg`, `data/boot_anim.bin` (480x320); Tab5 adds `data/tab5_boot_logo.jpg`, `data/tab5_boot_anim.bin` (640x360, shown doubled) |
+| Environments | `fnk0104n` (USB upload, 921600 baud), `fnk0104n_ota` (espota to `uniden-connect.local`), `tab5` (Launcher install or USB) |
+| Version | `include/version.h` (`UC_VERSION`), shown under SETTINGS, on the boot screen and in the serial log |
 
 ### 4.2 Source modules
 
 | Module | Responsibility |
 |---|---|
 | `src/main.cpp` | Start-up sequence and main loop. |
+| `include/board.h` | Board interface: display start-up, canvas, screen updates (full, region, half-size), brightness, touch, orientation, Launcher support. |
+| `src/board_fnk0104n.cpp` | FNK0104N board layer (ST77922 panel, touch mapping). |
+| `src/board_tab5.cpp` | Tab5 board layer: frame-buffer display updates, IMU auto-flip, M5.Speaker audio output, battery, power and Launcher return. |
 | `src/display_st77922.*` | ST77922 QSPI panel driver: init, PWM brightness, sleep, full-frame push in horizontal bands. |
 | `src/touch_st77922.*` | Touch controller driver (I2C 0x55, 16-bit registers). |
 | `src/ui.*` | All screens and widgets, touch handling, on-screen keyboard, boot animation, dimming, weather-alert banner, serial debug hooks. |
@@ -157,8 +193,11 @@ The ST77922 has no reset line. It only accepts full-width window writes reliably
 | `src/power.*` | BOOT button handling, clean shutdown, deep sleep with EXT0 wake on GPIO 0, GPIO hold release on wake. |
 | `src/battery.*` | Smoothed battery voltage and percentage, sampled once per second. |
 | `include/config.h` | Compile-time parameters and pin map (see section 6.1). |
+| `include/version.h` | Firmware version. |
 | `include/secrets.example.h` | Template for optional first-boot credentials. |
-| `tools/make_boot_assets.sh` | Regenerates the embedded boot logo and animation from the GIF / JPEG in the project root. |
+| `tools/make_boot_assets.sh` | Regenerates the embedded boot logos and animations (both boards) from the GIF / JPEG in the project root. |
+| `tools/make_tab5_libs.py` | Builds the Tab5 libraries package (Arduino-ESP32 `esp32p4_es` libraries for PlatformIO). |
+| `partitions_tab5.csv` | Tab5 partition table for direct USB flashing (the Launcher uses its own). |
 
 ### 4.3 Run-time tasks
 
@@ -169,18 +208,23 @@ The ST77922 has no reset line. It only accepts full-width window writes reliably
 | `audio` | 0 | 20 | 4 KB | Jitter buffer, resampling, I2S output |
 | `calls` | 1 | 1 | 8 KB | 50 ms block analysis, logging, WAV writing, replay |
 
-The UI draws into a full-screen 16-bit sprite held in PSRAM and pushes the whole frame to the panel. It redraws only when its state changes.
+The UI is laid out on a logical 480 x 320 screen and drawn through a scaling layer (1x on the
+FNK0104N, 2.67 x 2.25 with larger smooth fonts on the Tab5). It draws into a 16-bit canvas in
+PSRAM and redraws only when its state changes (at most every 40 ms). On the Tab5, backlit keys
+are cached as images and the main screen updates by region. The Tab5's audio output task feeds
+M5Unified's speaker driver instead of driving I2S directly.
 
 ### 4.4 Start-up sequence
 
-1. Release the GPIO holds left from deep sleep and report the wake cause.
-2. Load the settings from NVS. Initialise the display, apply the saved brightness, and show the boot logo.
-3. Start I2C, the touch controller, the audio codec (with the saved volume and mute), the battery monitor, and the call subsystem (SD mount).
-4. Set Wi-Fi to station mode with power save off, set the hostname `uniden-connect`, and configure the NTP time zone.
-5. Start the RTSP task. It waits for Wi-Fi on its own.
-6. If no Wi-Fi network is saved, open the setup screen and stop here.
-7. Otherwise, connect to Wi-Fi and loop the boot animation. The status line shows the current step. The animation ends when the scanner answers (minimum 3 s) or after a 25 s time-out, whichever comes first.
-8. Enter the main loop.
+1. Tab5 only: `M5.begin()` (display, touch, speaker, power), then the backlight is held off until the boot logo is drawn.
+2. Release the GPIO holds left from deep sleep (FNK0104N) and report the wake cause.
+3. Load the settings from NVS. Initialise the display, show the boot logo, then apply the saved brightness.
+4. Start I2C and the touch controller (FNK0104N), the audio output (with the saved volume and mute), the battery monitor, and the call subsystem (SD mount).
+5. Set Wi-Fi to station mode and configure the NTP time zone. On the Tab5, set the ESP32-C6 SDIO pins and wait until the Wi-Fi chip answers before connecting.
+6. Start the RTSP task. It waits for Wi-Fi on its own.
+7. If no Wi-Fi network is saved, open the setup screen and stop here.
+8. Otherwise, connect to Wi-Fi and loop the boot animation. The status line shows the current step and the version is shown in the corner. The animation ends when the scanner answers (minimum 3 s) or after a 25 s time-out, whichever comes first.
+9. Enter the main loop.
 
 ---
 
@@ -236,7 +280,7 @@ The received SDP is printed on the serial console for diagnostics.
 | Service | Detail |
 |---|---|
 | NTP | `pool.ntp.org`, `time.nist.gov`. Time zone `CST6CDT,M3.2.0,M11.1.0`. |
-| OTA | ArduinoOTA (espota), host `uniden-connect.local`, password-protected |
+| OTA | ArduinoOTA (espota), host `uniden-connect.local`, password-protected. FNK0104N only; the Tab5 is updated through the Launcher. |
 
 ---
 
@@ -271,6 +315,13 @@ The received SDP is printed on the serial console for diagnostics.
 | `POWER_HOLD_MS` | 1500 | BOOT hold time that opens the power menu |
 | `BATTERY_DIVIDER` | 2.0 | Battery sense divider ratio |
 | `BATTERY_DEBUG` | 0 | Set to 1 to print battery mV and % every second |
+| `UI_MIN_FRAME_MS` | 40 | Shortest time between screen redraws |
+| `TAB5_ROTATION` | 3 | Tab5 landscape orientation (1 or 3) |
+| `TAB5_AUTO_ROTATE` | 1 | Turn the picture over when the Tab5 is turned over (IMU) |
+| `TAB5_SPK_GAIN` | 12 | Tab5 speaker / headphone digital gain (M5Unified default 4) |
+| `TAB5_SD_SCK/MISO/MOSI/CS` | 43 / 39 / 44 / 42 | Tab5 microSD (SPI) |
+| `TAB5_WIFI_SDIO_PINS` | 12, 13, 11, 10, 9, 8, 15 | ESP32-C6 SDIO link |
+| `TAB5_BANDED`, `TAB5_DMA_BURST`, `TAB5_FB_CHUNK`, `TAB5_FB_GAP_US` | 0, 16, 4096, 30 | Tab5 screen-update tuning (normally left alone) |
 
 ### 6.2 Run-time settings (stored in NVS, retained through power-off)
 
@@ -295,6 +346,8 @@ Changes are written to flash a few seconds after the last change, and immediatel
 |---|---|
 | `include/secrets.h` | Optional. Copy it from `secrets.example.h`. Its `WIFI_SSID`, `WIFI_PASSWORD` and `OTA_PASSWORD` are copied into NVS on the first boot only. A compiled binary contains these values, so leave the file empty before distributing a build. |
 | `secrets.ini` | Optional. Copy it from `secrets.example.ini`. It provides `[ota] password` for the `fnk0104n_ota` upload environment. |
+
+Release binaries are built without `include/secrets.h`. Wi-Fi details are then set on the device's setup screen.
 
 Both files are listed in `.gitignore`.
 
@@ -349,6 +402,25 @@ Procedure:
 3. The device shows "Updating… NN %", closes the audio session cleanly, and restarts.
 4. Switch back to `env:fnk0104n` for USB uploads.
 
+On macOS, wireless uploads need **Local Network** permission for the program running PlatformIO
+(System Settings > Privacy & Security > Local Network, e.g. Visual Studio Code). Without it the
+upload fails with "Host … Not Found" / "No route to host".
+
+### 7.6 M5Stack Tab5 build and installation
+
+1. Once, build the Tab5 libraries package: `python3 tools/make_tab5_libs.py`. It downloads
+   Espressif's official Arduino-ESP32 3.3.10 `esp32p4_es` libraries (200 MHz PSRAM, current
+   ESP-Hosted) and packages them for PlatformIO.
+2. Select **`env:tab5`** and build. The result is `.pio/build/tab5/firmware.bin`
+   (released as `UnidenConnect-Tab5-vX.Y.Z.bin`).
+3. Copy the file to the Tab5's microSD card and install it with **bmorcelli's Launcher**
+   (SD > select the file > Install). KEYS > POWER > **LAUNCHER** returns to the Launcher.
+
+Toolchain note: PlatformIO's bundled Python lacks `lzma`, so the first Tab5 build may stop with
+`riscv32-esp-elf-g++: command not found`. Unpack `~/.platformio/dist/riscv32-esp-elf-*.tar.xz`
+with the system `tar` into `~/.platformio/packages/toolchain-riscv32-esp`, or run PlatformIO from
+a Python 3.10+ with `lzma` support.
+
 ---
 
 ## 8. Commissioning (first start)
@@ -366,6 +438,7 @@ On first start (or whenever no network is saved), the **setup** screen opens:
 1. **Wi-Fi network:** pick a network from the scan list, or choose **OTHER…** for a hidden SSID. Only 2.4 GHz networks are supported.
 2. **Password:** use the on-screen keyboard. **SHOW** / **HIDE** toggles visibility. Tap **OK** when done.
 3. **Scanner IP:** check it or edit it. The default is 192.168.1.2.
+   The bottom line of the setup screen shows the board's own IP address, network and signal.
 4. **Update password:** optional. It enables OTA updates.
 5. **SAVE & CONNECT:** the device tries to connect and saves the details only if the connection succeeds.
 
@@ -379,11 +452,12 @@ The device then shows the main screen. The scanner indicator turns green once GS
 
 | Area | Content |
 |---|---|
-| Status bar | Scanner indicator (green = answering), clock (shown once the scanner is online; "SDS200" before that), audio indicator, red **REC** while recording, SPK level, battery, signal bars |
+| Status bar | Scanner indicator (green = answering), clock (shown once the scanner is online; "SDS200" before that), audio indicator, red **REC** while recording, SPK level, Wi-Fi icon (arcs = signal strength, red dot = not connected), battery, signal bars |
 | Body | System (blue), department (yellow), channel (large), frequency / TGID / modulation, service type, site / RSSI / scanner info line. An orange **HOLD** tag marks held items. |
 | Buttons | **SPK −**, **SPK +** (board speaker), **MUTE** (board speaker only), **KEYS**, **SCAN** (above MUTE), **WX** (above KEYS) |
 
 - The scanner's own volume and squelch are not changed by the device.
+- **SPK −** / **SPK +** play a short beep at the new level (unless muted).
 - **WX** puts the scanner into NOAA weather mode.
 - **SCAN** returns the scanner to normal scanning and releases any System / Department / Channel hold.
 - Whichever of WX and SCAN is active is outlined.
@@ -399,6 +473,7 @@ The device then shows the main screen. The scanner indicator turns green once GS
   - **RECENT**
   - **FAVS**
   - **SETTINGS**
+  - **POWER** (opens the power menu)
   - **BACK**
 
 ### 9.3 RECENT screen
@@ -418,6 +493,7 @@ The device then shows the main screen. The scanner indicator turns green once GS
 
 ### 9.5 SETTINGS screen
 
+- The header shows the firmware version ("Version 2.0.1").
 - Brightness, dim-after time, dimmed level and key-light colour.
 - Status of Wi-Fi / IP, scanner IP, SD card free space and the OTA service.
 - **WI-FI SETUP** (with **FORGET WI-FI**), **RECONNECT AUDIO**, **REBOOT SCANNER** (tap twice), **BACK**.
@@ -439,21 +515,29 @@ The device then shows the main screen. The scanner indicator turns green once GS
   - A beep repeats every 4 s until the banner is tapped.
 - **Condition:** the 1050 Hz tone can be detected only while the scanner is tuned to a weather channel. That means WX mode is active, or the SDS200's own weather-alert priority is enabled.
 
-### 9.8 Power control (BOOT button)
+### 9.8 Power control
 
 | Action | Result |
 |---|---|
-| Hold BOOT ~1.5 s | Power menu opens |
+| Hold BOOT ~1.5 s (FNK0104N), or **KEYS > POWER** (both boards) | Power menu opens |
 | **POWER OFF** | Finishes the recording, sends RTSP `TEARDOWN`, saves settings, turns off the panel, backlight and amplifier, and enters deep sleep |
 | **RESTART** | Same clean shutdown, then a software restart |
 | **CANCEL** or a short BOOT press | Closes the menu |
-| BOOT press while off | Wakes the device (EXT0 wake on GPIO 0) |
+| **LAUNCHER** (Tab5, when installed under bmorcelli's Launcher) | Clean shutdown, then boots the Launcher |
+| BOOT press while off (FNK0104N) / power button (Tab5) | Turns the device back on |
 
 Deep sleep is a low-power state, not an isolation of the battery. Disconnect the battery for long-term storage.
 
 ### 9.9 Battery indicator
 
-Shows the percentage derived from the sensed cell voltage. `--` means there is no valid reading.
+Shows the percentage derived from the sensed cell voltage (FNK0104N) or from M5Unified's power
+monitor (Tab5). `--` means there is no valid reading.
+
+### 9.10 Tab5 screen orientation
+
+When the Tab5 is held upside down for about a second, the picture and the touch input turn over
+by 180° and the whole screen is redrawn. Portrait positions and lying flat keep the last
+orientation. Set `TAB5_AUTO_ROTATE` to 0 to disable.
 
 ---
 
@@ -462,7 +546,8 @@ Shows the percentage derived from the sensed cell voltage. `--` means there is n
 ### 10.1 microSD card
 
 - **Format:** FAT32.
-- **Mount:** the card is mounted at start-up in 4-bit SDMMC mode, falling back to 1-bit mode.
+- **Mount (FNK0104N):** the card is mounted at start-up in 4-bit SDMMC mode, falling back to 1-bit mode.
+- **Mount (Tab5):** SPI mode, 25 MHz.
 
 | Path | Content |
 |---|---|
@@ -487,12 +572,13 @@ Settings are kept in the NVS namespace `uconnect`. Erasing the flash (for exampl
 
 ### 11.1 Firmware updates
 
-Use USB (section 7.4) or OTA (section 7.5). Settings in NVS are kept across firmware updates.
+FNK0104N: use USB (section 7.4) or OTA (section 7.5). Tab5: install the new file through the
+Launcher (section 7.6). Settings in NVS are kept across firmware updates.
 
 ### 11.2 Boot logo and animation
 
 1. Replace `Uniden Connect Bootup.gif` and/or `Uniden Connect boot logo.jpeg` in the project root.
-2. Run `sh tools/make_boot_assets.sh`. It needs `ffmpeg` and `python3`, and produces 480 x 320 baseline JPEG frames in `data/boot_anim.bin` (format `UCA1`) and `data/boot_logo.jpg`.
+2. Run `sh tools/make_boot_assets.sh`. It needs `ffmpeg` and `python3`, and produces 480 x 320 baseline JPEG frames in `data/boot_anim.bin` (format `UCA1`) and `data/boot_logo.jpg`, plus 640 x 360 versions for the Tab5 (`data/tab5_boot_anim.bin`, `data/tab5_boot_logo.jpg`).
 3. Rebuild and upload.
 
 ### 11.3 Serial diagnostics
@@ -503,9 +589,11 @@ The serial console runs at 115200 baud and reports:
 - touch coordinates, when `TOUCH_DEBUG` is 1;
 - battery readings, when `BATTERY_DEBUG` is 1.
 
-The console also accepts two debug inputs:
-- `S` returns a raw RGB565 frame-buffer dump.
+The console also accepts these debug inputs:
+- `S` returns a raw RGB565 frame-buffer dump (`SHOT` + 320 x 480 on the FNK0104N; `SHT3` + width, height and byte order on the Tab5).
 - `P<n>` switches to UI page *n*.
+- `B` plays the volume beep.
+- `L` shows the boot logo.
 
 ---
 
@@ -526,7 +614,10 @@ The console also accepts two debug inputs:
 | Hiss is recorded / quiet calls are missed | Threshold | Raise / lower `REC_SILENCE_RMS` (e.g. 500 / 200) |
 | "no SD card" | Format or seating | Use FAT32. Re-seat the card and restart. |
 | Wrong time | Time zone or no internet | Set `TIMEZONE`. Make sure the network has internet access. |
-| OTA upload fails | Password mismatch, or the device is off or on another subnet | Match `secrets.ini` to the device password. Check that `uniden-connect.local` resolves. |
+| OTA upload fails | Password mismatch, or the device is off or on another subnet | Match `secrets.ini` to the device password. Check that `uniden-connect.local` resolves, or upload to the IP address (`--upload-port 192.168.1.x`). |
+| OTA upload: "Host … Not Found" / "No route to host" on macOS | macOS Local Network permission | System Settings > Privacy & Security > Local Network: allow Visual Studio Code (or the terminal used) |
+| Tab5 build: `riscv32-esp-elf-g++: command not found` | PlatformIO's Python cannot unpack the P4 toolchain (no `lzma`) | See the toolchain note in section 7.6 |
+| Tab5: Wi-Fi does not connect | ESP32-C6 still starting, or wrong network | The firmware waits for the C6 before connecting; check the network on the setup screen and restart once |
 | Battery shows an implausible % | Divider tolerance | Adjust `BATTERY_DIVIDER`. Use `BATTERY_DEBUG` to check. |
 | Blank serial monitor | CDC not enabled, or the output was missed | Make sure `-DARDUINO_USB_CDC_ON_BOOT=1` is set. Press RESET after opening the monitor. |
 
@@ -536,7 +627,9 @@ The console also accepts two debug inputs:
 
 - The device supports one SDS200 and one audio listener. The scanner does not allow simultaneous listeners.
 - An RTSP session that was not torn down (after a USB upload, a hardware reset or a power loss) persists on the scanner until the scanner is restarted.
-- Only 2.4 GHz Wi-Fi is supported (ESP32-S3 limitation).
+- Only 2.4 GHz Wi-Fi is supported (ESP32-S3 and ESP32-C6 limitation).
+- Bluetooth speakers are not supported: both boards have Bluetooth Low Energy only, which cannot stream audio to A2DP speakers. A Bluetooth transmitter on the audio output (Tab5 3.5 mm jack) can be used instead.
+- Tab5: no wireless (OTA) updates (installs go through the Launcher); the speaker is not muted automatically when something is plugged into the 3.5 mm jack.
 - The scanner's own volume and squelch are not controlled from the device.
 - The 1050 Hz alert works only while the scanner is receiving a NOAA weather channel.
 - Audio quality is limited by the scanner's stream: G.711, 8 kHz.
@@ -553,4 +646,8 @@ The console also accepts two debug inputs:
 4. Community FNK0104N notes (ST77922 init table, touch registers, audio pins), https://github.com/emailman/Freenove_FNK0104N_MicroPython
 5. Espressif, *esp-bsp* ES8311 driver (codec clock tables), Apache-2.0.
 6. IETF RFC 2326 (RTSP 1.0), RFC 3550 (RTP), RFC 3551 (RTP A/V profile, PCMU/PCMA).
+7. M5Stack, *Tab5 documentation*, https://docs.m5stack.com/en/core/Tab5
+8. M5Stack, *M5Unified* and *M5GFX* libraries, https://github.com/m5stack
+9. Espressif, *Arduino-ESP32* releases (esp32p4_es libraries), https://github.com/espressif/arduino-esp32/releases
+10. bmorcelli, *Launcher*, https://github.com/bmorcelli/Launcher
 
